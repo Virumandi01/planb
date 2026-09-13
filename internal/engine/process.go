@@ -59,3 +59,17 @@ func StopInstance(pid int) error {
 	// Send SIGTERM (Graceful Kill Signal)
 	return proc.Signal(syscall.SIGTERM)
 }
+
+// IsPIDAlive checks if a process ID is still alive in the OS kernel
+func IsPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	// Signal 0 probes whether the PID exists without killing it
+	err = proc.Signal(syscall.Signal(0))
+	return err == nil
+}

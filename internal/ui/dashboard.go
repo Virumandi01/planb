@@ -56,11 +56,11 @@ type model struct {
 	input   textinput.Model
 	history []logLine
 
-	// New Navigation States
+	// Navigation States
 	focusedPanel string // "terminal" or "table"
 	cursor       int    // Which row is highlighted in the table
 	scrollOffset int    // Viewport window tracking pointer
-	currentView  string // Will be "main" or "settings"
+	currentView  string // "main" or "settings"
 }
 
 type tickMsg time.Time
@@ -69,61 +69,55 @@ func tick() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
+// reconcileInstances combines persistent config instances with ephemeral radar-discovered ports
+func reconcileInstances() map[string]config.Instance {
+	cfg, _ := config.LoadConfig()
+	activeMap := make(map[string]config.Instance)
+
+	registeredPorts := make(map[int]bool)
+
+	// 1. Process explicitly saved user instances
+	for id, inst := range cfg.Instances {
+		if inst.Status == "LIVE" && !engine.IsPIDAlive(inst.LastPID) {
+			inst.Status = "STOPPED"
+			cfg.Instances[id] = inst
+		}
+		if inst.TargetPort > 0 && inst.Status == "LIVE" {
+			registeredPorts[inst.TargetPort] = true
+		}
+		activeMap[id] = inst
+	}
+
+	// 2. Discover active network listeners in real-time (Ephemeral only, never saved to disk)
+	discovered := monitor.ScanGlobalNetwork()
+	radarCount := 0
+	seenRadarPorts := make(map[int]bool)
+	for _, app := range discovered {
+		if registeredPorts[app.Port] || seenRadarPorts[app.Port] {
+			continue // Skip already managed service
+		}
+
+		seenRadarPorts[app.Port] = true
+
+		radarCount++
+		radarID := fmt.Sprintf("R%02d", radarCount)
+		activeMap[radarID] = config.Instance{
+			ID:           radarID,
+			Name:         fmt.Sprintf("%s_%d", app.Name, app.Port),
+			Path:         app.Path,
+			StartCommand: "External Process",
+			TargetPort:   app.Port,
+			Status:       "LIVE",
+			LastPID:      app.PID,
+		}
+	}
+
+	return activeMap
+}
+
 func InitialModel() model {
 	cpu, ram := monitor.GetSystemStats()
-	cfg, _ := config.LoadConfig()
-
-	// Global Radar Boot Sequence
-	discovered := monitor.ScanGlobalNetwork()
-	needsSave := false
-
-	opCount, lhCount := 0, 0
-	for k := range cfg.Instances {
-		if strings.HasPrefix(k, "OP") {
-			opCount++
-		}
-		if strings.HasPrefix(k, "LH") {
-			lhCount++
-		}
-	}
-
-	for _, app := range discovered {
-		alreadyTracked := false
-		for _, inst := range cfg.Instances {
-			if inst.LastPID == app.PID && inst.Status == "LIVE" {
-				alreadyTracked = true
-				break
-			}
-		}
-
-		if !alreadyTracked {
-			var newID string
-			if app.IsLocal {
-				lhCount++
-				newID = fmt.Sprintf("LH%02d", lhCount)
-			} else {
-				opCount++
-				newID = fmt.Sprintf("OP%02d", opCount)
-			}
-
-			defaultName := fmt.Sprintf("%s_%d", app.Name, app.Port)
-
-			cfg.Instances[newID] = config.Instance{
-				ID:           newID,
-				Name:         defaultName,
-				Path:         app.Path,
-				StartCommand: "External Process",
-				TargetPort:   app.Port,
-				Status:       "LIVE",
-				LastPID:      app.PID,
-			}
-			needsSave = true
-		}
-	}
-
-	if needsSave {
-		_ = config.SaveConfig(cfg)
-	}
+	allInstances := reconcileInstances()
 
 	ti := textinput.New()
 	ti.Placeholder = "Type command... (Press 'Tab' to switch focus to table navigation)"
@@ -136,15 +130,13 @@ func InitialModel() model {
 	return model{
 		cpuLoad:      cpu,
 		ramUsed:      ram,
-		instances:    cfg.Instances,
+		instances:    allInstances,
 		input:        ti,
 		history:      []logLine{{text: "System Boot: Global Radar Scan Complete.", isErr: false, isCmd: false}},
-		focusedPanel: "terminal", // Boot directly focused into the terminal prompt
+		focusedPanel: "terminal",
 		cursor:       0,
 		scrollOffset: 0,
-
-		// added line any error , delete it
-		currentView: "main",
+		currentView:  "main",
 	}
 }
 
@@ -161,8 +153,6 @@ func (m *model) addLog(text string, isErr bool, isCmd bool) {
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
-
-	// Get total instances count for boundary protection
 	totalInstances := len(m.instances)
 
 	switch msg := msg.(type) {
@@ -174,13 +164,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 
 		case tea.KeyTab:
-			// Toggle focus between the panel views seamlessly
 			if m.focusedPanel == "terminal" {
 				m.focusedPanel = "table"
-				m.input.Blur() // Turn off blinking text cursor
+				m.input.Blur()
 			} else {
 				m.focusedPanel = "terminal"
-				m.input.Focus() // Turn on blinking text cursor
+				m.input.Focus()
 			}
 			return m, nil
 
@@ -193,7 +182,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		// Handle specific navigation keystrokes if the table panel has active focus
 		if m.focusedPanel == "table" && totalInstances > 0 {
 			switch msg.String() {
 			case "up", "k":
@@ -210,27 +198,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		m.cpuLoad, m.ramUsed = monitor.GetSystemStats()
-		cfg, _ := config.LoadConfig()
-		m.instances = cfg.Instances
-
-		// Keep auto-port scanner logic active in background thread
-		needsSave := false
-		for k, inst := range cfg.Instances {
-			if inst.Status == "LIVE" && inst.TargetPort == 0 {
-				detectedPort := monitor.DetectPort(inst.LastPID)
-				if detectedPort > 0 {
-					inst.TargetPort = detectedPort
-					cfg.Instances[k] = inst
-					needsSave = true
-					m.addLog(fmt.Sprintf("System detected %s bound to Port %d", k, detectedPort), false, false)
-				}
-			}
-		}
-		if needsSave {
-			_ = config.SaveConfig(cfg)
-		}
-
-		m.instances = cfg.Instances
+		m.instances = reconcileInstances()
 		return m, tick()
 	}
 
@@ -273,6 +241,7 @@ func (m *model) processCommand(inputStr string) {
 		inst.Name = newName
 		cfg.Instances[targetID] = inst
 		_ = config.SaveConfig(cfg)
+		m.instances = reconcileInstances()
 		m.addLog(fmt.Sprintf("Successfully renamed %s to '%s'", targetID, newName), false, false)
 
 	case "info":
@@ -281,8 +250,7 @@ func (m *model) processCommand(inputStr string) {
 			return
 		}
 		targetID := strings.ToUpper(parts[1])
-		cfg, _ := config.LoadConfig()
-		inst, exists := cfg.Instances[targetID]
+		inst, exists := m.instances[targetID]
 
 		if !exists {
 			m.addLog(fmt.Sprintf("Error: No instance found with ID '%s'", targetID), true, false)
@@ -340,24 +308,28 @@ func (m *model) processCommand(inputStr string) {
 			return
 		}
 		targetID := strings.ToUpper(parts[1])
-		cfg, _ := config.LoadConfig()
-		inst, exists := cfg.Instances[targetID]
+		inst, exists := m.instances[targetID]
 
 		if !exists {
 			m.addLog(fmt.Sprintf("Error: No instance found with ID '%s'", targetID), true, false)
 			return
 		}
 
-		// --- SYSTEM SAFETY LOCK ---
-		if inst.StartCommand == "External Process" && !strings.HasPrefix(inst.Path, "/Users/") {
+		// Cross-platform safety check for system paths
+		isUserPath := strings.HasPrefix(inst.Path, "/Users/") || strings.HasPrefix(inst.Path, "/home/")
+		if inst.StartCommand == "External Process" && !isUserPath {
 			m.addLog(fmt.Sprintf("SAFETY LOCK: '%s' is an OS-level process. Access Denied.", targetID), true, false)
 			return
 		}
 
 		_ = engine.StopInstance(inst.LastPID)
-		inst.Status = "STOP"
-		cfg.Instances[targetID] = inst
-		_ = config.SaveConfig(cfg)
+		cfg, _ := config.LoadConfig()
+		if saved, ok := cfg.Instances[targetID]; ok {
+			saved.Status = "STOPPED"
+			cfg.Instances[targetID] = saved
+			_ = config.SaveConfig(cfg)
+		}
+		m.instances = reconcileInstances()
 		m.addLog(fmt.Sprintf("Successfully stopped %s.", targetID), false, false)
 
 	case "start":
@@ -371,6 +343,8 @@ func (m *model) processCommand(inputStr string) {
 		currentDir, _ := os.Getwd()
 		homeDir, _ := os.UserHomeDir()
 		logsDir := filepath.Join(homeDir, ".planb", "logs")
+		_ = os.MkdirAll(logsDir, 0755)
+
 		cfg, _ := config.LoadConfig()
 
 		nextNum := len(cfg.Instances) + 1
@@ -395,14 +369,16 @@ func (m *model) processCommand(inputStr string) {
 			LastPID:      pid,
 		}
 		_ = config.SaveConfig(cfg)
+		m.instances = reconcileInstances()
 		m.addLog(fmt.Sprintf("Started %s [%s] on PID: %d", name, nextID, pid), false, false)
 
 	default:
 		m.addLog(fmt.Sprintf("Unknown command: %s", action), true, false)
 	}
 }
+
 func (m model) MainView() string {
-	header := titleStyle.Render("PLAN-B MANAGEMENT SYSTEM | Planet VE v0.1")
+	header := titleStyle.Render("Plan-B | Planet ve v0.1")
 
 	activeCount := 0
 	for _, inst := range m.instances {
@@ -412,19 +388,19 @@ func (m model) MainView() string {
 	}
 
 	systemState := textStyle.Render(
-		fmt.Sprintf("[SYSTEM STATE]\n"+
-			"Core Engine: Active (Live)   | Active Instances: %-5d | Ports Bound: %-5d\n"+
-			"Host CPU   : %-14s  | Host Memory     : %-14s\n", activeCount, activeCount, m.cpuLoad, m.ramUsed),
+		fmt.Sprintf("System\n"+
+			"Core Engine: Active (Live)  | Active Instances: %-5d   | Ports Bound: %-5d\n"+
+			"Host CPU   : %-14s  | Host Memory     : %-14s", activeCount, activeCount, m.cpuLoad, m.ramUsed),
 	)
 	systemBox := baseStyle.Render(systemState)
 
-	// --- SMART SORTING: DEV APPS TOP, SYSTEM APPS BOTTOM ---
+	// Sort Dev Apps vs System Apps
 	var devKeys []string
 	var systemKeys []string
 
 	for k, inst := range m.instances {
-		// If it's an external process AND not in your user folder, it's a System app
-		isSystem := inst.StartCommand == "External Process" && !strings.HasPrefix(inst.Path, "/Users/")
+		isUserPath := strings.HasPrefix(inst.Path, "/Users/") || strings.HasPrefix(inst.Path, "/home/")
+		isSystem := inst.StartCommand == "External Process" && !isUserPath
 
 		if isSystem {
 			systemKeys = append(systemKeys, k)
@@ -432,15 +408,18 @@ func (m model) MainView() string {
 			devKeys = append(devKeys, k)
 		}
 	}
-	sort.Strings(devKeys)
-	sort.Strings(systemKeys)
+	sort.Slice(devKeys, func(i, j int) bool {
+		return devKeys[i] < devKeys[j]
+	})
+	sort.Slice(systemKeys, func(i, j int) bool {
+		return systemKeys[i] < systemKeys[j]
+	})
 	allKeys := append(devKeys, systemKeys...)
 
-	// --- FIXED VIEWPORT SLICING LOGIC (MAX 6 ROWS SHOWN) ---
+	// Viewport slicing (Max 6 rows shown)
 	maxRowsShown := 6
 	totalRows := len(allKeys)
 
-	// Automatically adjust scrolling frame offsets based on cursor position
 	if m.cursor < m.scrollOffset {
 		m.scrollOffset = m.cursor
 	} else if m.cursor >= m.scrollOffset+maxRowsShown {
@@ -484,17 +463,16 @@ func (m model) MainView() string {
 
 			rowText := fmt.Sprintf("%-6s | %-18s | %-8s | %-6s | %-8s | %-30s", id, inst.Name, stateStr, portStr, runtime, path)
 
-			// Highlight the row if the table panel has active focus and this row matches the cursor pointer
 			if m.focusedPanel == "table" && i == m.cursor {
-				rows = append(rows, lipgloss.NewStyle().Background(lipgloss.Color("238")).Foreground(lipgloss.Color("255")).Bold(true).Render("➔ "+rowText[2:]))
+				rows = append(rows, lipgloss.NewStyle().Background(lipgloss.Color("238")).Foreground(lipgloss.Color("255")).Bold(true).Render("➔ "+rowText))
 			} else {
-				rows = append(rows, textStyle.Render("  "+rowText[2:]))
+				rows = append(rows, textStyle.Render("  "+rowText))
 			}
 		}
 	}
 
 	tableHeader := textStyle.Bold(true).Render(
-		fmt.Sprintf("   %-6s | %-18s | %-8s | %-6s | %-8s | %-30s", "ID", "Name", "State", "Port", "Runtime", "Deployment Path"),
+		fmt.Sprintf("  %-6s | %-18s | %-8s | %-6s | %-8s | %-30s", "ID", "Name", "State", "Port", "Runtime", "Deployment Path"),
 	)
 
 	tableTitle := "[INSTANCE REPOSITORY]"
@@ -503,7 +481,6 @@ func (m model) MainView() string {
 	}
 	tableArea := textStyle.Render(tableTitle + "\n" + tableHeader + "\n" + strings.Repeat("-", 88) + "\n" + strings.Join(rows, "\n"))
 
-	// Dynamic border rendering for the table
 	var finalTableBox string
 	if m.focusedPanel == "table" {
 		finalTableBox = focusedStyle.Render(tableArea)
@@ -511,7 +488,6 @@ func (m model) MainView() string {
 		finalTableBox = baseStyle.Render(tableArea)
 	}
 
-	// Build the Fixed-Height Embedded Terminal History
 	historyLines := ""
 	emptyLinesNeeded := 4 - len(m.history)
 	for i := 0; i < emptyLinesNeeded; i++ {
@@ -526,15 +502,13 @@ func (m model) MainView() string {
 			historyLines += successStyle.Render(">> "+msg.text) + "\n"
 		}
 	}
-	// --- NEW BORDER-INTEGRATED HEADER ---
+
 	terminalTitle := "╭──── TERMINAL ─"
 	if m.focusedPanel == "terminal" {
 		terminalTitle = "╭──── Terminal ──"
 	}
 
-	// FIX: Set total target width to 89 (87 inner width + 2 borders)
 	targetTotalWidth := 89
-	// Subtract the title length AND the 1 closing "╮" character
 	fillCount := targetTotalWidth - len([]rune(terminalTitle)) - 1
 	if fillCount < 0 {
 		fillCount = 0
@@ -549,7 +523,6 @@ func (m model) MainView() string {
 
 	inputArea := historyLines + m.input.View()
 
-	// Bottom box uses 87 inner width (which + 2 borders equals 89 total)
 	var finalInputBox string
 	if m.focusedPanel == "terminal" {
 		finalInputBox = topLine + "\n" + lipgloss.NewStyle().
@@ -571,90 +544,10 @@ func (m model) MainView() string {
 	return lipgloss.JoinVertical(lipgloss.Left, header, systemBox, finalTableBox, finalInputBox, footerBox)
 }
 
-// This is the Router. It decides which screen to draw!
+// Router
 func (m model) View() string {
 	if m.currentView == "settings" {
 		return m.SettingsView()
 	}
 	return m.MainView()
-}
-
-// This draws the new Settings Page
-func (m model) SettingsView() string {
-	header := titleStyle.Render("PLAN-B MANAGEMENT SYSTEM | Settings & Configuration")
-
-	// Load current settings to display them
-	s, _ := config.LoadSettings()
-
-	// 1. Permissions & Background Processes Box
-	healthStatus := "OFF (Manual Only)"
-	if s.AutoHealthCheck {
-		healthStatus = "ON (Active Ram Usage)"
-	}
-
-	bgText := textStyle.Render(
-		"[BACKGROUND PROCESSES & PERMISSIONS]\n" +
-			fmt.Sprintf("Auto-Health Checker  : %s\n", healthStatus) +
-			fmt.Sprintf("Cloudflare Tunnel ID : %s\n", s.CloudflareTunnelID),
-	)
-	bgBox := baseStyle.Render(bgText)
-
-	// 2. Core Directories & Files Box
-	dirText := textStyle.Render(
-		"[CORE DIRECTORIES & LOGGING PATHS]\n" +
-			fmt.Sprintf("Logs Directory       : %s\n", s.LogsLocation) +
-			fmt.Sprintf("Error Book Location  : %s\n", s.ErrorLogsLocation) +
-			fmt.Sprintf("Host Book Location   : %s\n", s.HostBookLocation),
-	)
-	dirBox := baseStyle.Render(dirText)
-
-	// 3. Command Reference / Help Box
-	helpText := textStyle.Render(
-		"[COMMAND REFERENCE MANUAL]\n" +
-			"start [Name] [Cmd] : Launch a new background ghost process.\n" +
-			"stop [ID]          : Gracefully terminate a process.\n" +
-			"info [ID]          : View detailed path and execution data.\n" +
-			"logs [ID]          : Print the last execution output logs.\n" +
-			"nchange [ID] [Name]: Rename a tracked process.\n" +
-			"home / back        : Return to the main instance dashboard.",
-	)
-	helpBox := baseStyle.Render(helpText)
-
-	// Group the settings boxes together
-	settingsArea := lipgloss.JoinVertical(lipgloss.Left, bgBox, dirBox, helpBox)
-
-	// The Embedded Terminal (Reused from your main view!)
-	terminalTitle := "╭──── TERMINAL ──● SETTINGS OVERRIDE ─"
-	targetTotalWidth := 89
-	fillCount := targetTotalWidth - len([]rune(terminalTitle)) - 1
-	if fillCount < 0 {
-		fillCount = 0
-	}
-	topLine := terminalTitle + strings.Repeat("─", fillCount) + "╮"
-	topLine = lipgloss.NewStyle().Foreground(lipgloss.Color("69")).Render(topLine)
-
-	historyLines := ""
-	emptyLinesNeeded := 4 - len(m.history)
-	for i := 0; i < emptyLinesNeeded; i++ {
-		historyLines += "\n"
-	}
-	for _, msg := range m.history {
-		if msg.isCmd {
-			historyLines += echoStyle.Render("PLAN-B > "+msg.text) + "\n"
-		} else if msg.isErr {
-			historyLines += errorStyle.Render(">> "+msg.text) + "\n"
-		} else {
-			historyLines += successStyle.Render(">> "+msg.text) + "\n"
-		}
-	}
-
-	finalInputBox := topLine + "\n" + lipgloss.NewStyle().
-		Border(lipgloss.NormalBorder(), false, true, true, true).
-		BorderForeground(lipgloss.Color("69")).Width(87).Render(historyLines+m.input.View())
-
-	footer := textStyle.Render("Controls: Type 'home' to return | [Esc/Ctrl+C] Exit.")
-	footerBox := baseStyle.Render(footer)
-
-	// Stack the whole page vertically
-	return lipgloss.JoinVertical(lipgloss.Left, header, settingsArea, finalInputBox, footerBox)
 }
