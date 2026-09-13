@@ -332,6 +332,25 @@ func (m *model) processCommand(inputStr string) {
 		m.instances = reconcileInstances()
 		m.addLog(fmt.Sprintf("Successfully stopped %s.", targetID), false, false)
 
+	case "delete", "rm":
+		if len(parts) < 2 {
+			m.addLog("Usage: delete [ID]", true, false)
+			return
+		}
+		targetID := strings.ToUpper(parts[1])
+		cfg, _ := config.LoadConfig()
+
+		if _, exists := cfg.Instances[targetID]; !exists {
+			m.addLog(fmt.Sprintf("Error: No instance found with ID '%s'", targetID), true, false)
+			return
+		}
+
+		// Remove from map and save back to disk
+		delete(cfg.Instances, targetID)
+		_ = config.SaveConfig(cfg)
+		m.instances = reconcileInstances()
+		m.addLog(fmt.Sprintf("Purged instance %s from registry.", targetID), false, false)
+
 	case "start":
 		if len(parts) < 3 {
 			m.addLog("Usage: start [Name] [Command]", true, false)
@@ -475,9 +494,9 @@ func (m model) MainView() string {
 		fmt.Sprintf("  %-6s | %-18s | %-8s | %-6s | %-8s | %-30s", "ID", "Name", "State", "Port", "Runtime", "Deployment Path"),
 	)
 
-	tableTitle := "[INSTANCE REPOSITORY]"
+	tableTitle := "Instance "
 	if m.focusedPanel == "table" {
-		tableTitle = "[INSTANCE REPOSITORY] ● ACTIVE NAVIGATION MODE (Use Up/Down Arrows)"
+		tableTitle = "Instance | (Use Up/Down Arrows)"
 	}
 	tableArea := textStyle.Render(tableTitle + "\n" + tableHeader + "\n" + strings.Repeat("-", 88) + "\n" + strings.Join(rows, "\n"))
 
