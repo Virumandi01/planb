@@ -9,62 +9,103 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-var (
-	menuBoxStyle = lipgloss.NewStyle().
-			BorderStyle(lipgloss.NormalBorder()).
-			BorderForeground(lipgloss.Color("240")).
-			PaddingRight(2).
-			Width(25)
-
-	contentBoxStyle = lipgloss.NewStyle().
-			BorderStyle(lipgloss.NormalBorder()).
-			BorderForeground(lipgloss.Color("69")).
-			PaddingRight(2).
-			Width(62)
-)
+var settingsMenuItems = []string{
+	"General Settings",
+	"Cloudflare Network",
+	"System Directories",
+	"Help & Commands",
+}
 
 func (m model) SettingsView() string {
-	header := titleStyle.Render("PLAN-B MANAGEMENT SYSTEM | Settings & Configuration")
-
-	s, _ := config.LoadSettings()
-
-	// 1. Navigation Menu (Left Pane)
-	menuText := textStyle.Render(
-		"[ NAVIGATION ]\n\n" +
-			"➔  General Settings\n" +
-			"   Cloudflare Network\n" +
-			"   System Directories\n" +
-			"   Help & Commands\n",
-	)
-	menuBox := menuBoxStyle.Render(menuText)
-
-	// 2. Details (Right Pane)
-	healthStatus := "OFF (Manual Only)"
-	if s.AutoHealthCheck {
-		healthStatus = "ON (Active Ram Usage)"
+	totalWidth := m.width - 4
+	if totalWidth < 88 {
+		totalWidth = 88
+	}
+	leftWidth := 26
+	rightWidth := totalWidth - leftWidth - 2
+	if rightWidth < 50 {
+		rightWidth = 50
 	}
 
-	contentText := textStyle.Render(
-		"[ GENERAL SETTINGS ]\n\n" +
+	menuBorder := lipgloss.Color("240")
+	termBorder := lipgloss.Color("240")
+	if m.focusedPanel == "settings_menu" {
+		menuBorder = lipgloss.Color("39") // Highlighted Cyan
+	} else {
+		termBorder = lipgloss.Color("39")
+	}
+
+	menuBoxStyle := lipgloss.NewStyle().
+		BorderStyle(lipgloss.NormalBorder()).
+		BorderForeground(menuBorder).
+		Padding(0, 1).
+		Width(leftWidth)
+
+	contentBoxStyle := lipgloss.NewStyle().
+		BorderStyle(lipgloss.NormalBorder()).
+		BorderForeground(lipgloss.Color("69")).
+		Padding(0, 1).
+		Width(rightWidth)
+
+	header := titleStyle.Render("PLAN-B MANAGEMENT SYSTEM | Settings & Configuration")
+	s, _ := config.LoadSettings()
+
+	// 1. Dynamic Navigation Menu (Left Pane)
+	var menuLines []string
+	menuLines = append(menuLines, "[ NAVIGATION ]", "")
+	for i, item := range settingsMenuItems {
+		if i == m.cursor {
+			if m.focusedPanel == "settings_menu" {
+				menuLines = append(menuLines, lipgloss.NewStyle().Foreground(lipgloss.Color("51")).Bold(true).Render("➔ "+item))
+			} else {
+				menuLines = append(menuLines, "➔ "+item)
+			}
+		} else {
+			menuLines = append(menuLines, "  "+item)
+		}
+	}
+	menuBox := menuBoxStyle.Render(textStyle.Render(strings.Join(menuLines, "\n")))
+
+	// 2. Dynamic Details (Right Pane)
+	var contentBody string
+	switch m.cursor {
+	case 0: // General Settings
+		healthStatus := "OFF (Manual Only)"
+		if s.AutoHealthCheck {
+			healthStatus = "ON (Active RAM Usage)"
+		}
+		contentBody = "[ GENERAL SETTINGS ]\n\n" +
 			fmt.Sprintf("Auto-Health Checker  : %s\n", healthStatus) +
-			fmt.Sprintf("Cloudflare Tunnel ID : %s\n\n", s.CloudflareTunnelID) +
-			"[ SYSTEM DIRECTORIES ]\n\n" +
+			fmt.Sprintf("AI Mode              : OFF (Toggle with 'ai on' / 'ai off')\n")
+	case 1: // Cloudflare Network
+		contentBody = "[ CLOUDFLARE NETWORK ]\n\n" +
+			fmt.Sprintf("Cloudflare Tunnel ID : %s\n", s.CloudflareTunnelID) +
+			"Status               : Configured in local settings\n"
+	case 2: // System Directories
+		contentBody = "[ SYSTEM DIRECTORIES ]\n\n" +
 			fmt.Sprintf("Logs Directory       : %s\n", s.LogsLocation) +
-			fmt.Sprintf("Host Book Location   : %s\n", s.HostBookLocation),
-	)
-	contentBox := contentBoxStyle.Render(contentText)
+			fmt.Sprintf("Host Book Location   : %s\n", s.HostBookLocation)
+	case 3: // Help & Commands
+		contentBody = "[ HELP & COMMANDS ]\n\n" +
+			"start <Name> <Cmd>   : Launch background process\n" +
+			"stop <ID>            : Stop running instance\n" +
+			"delete <ID>          : Remove instance from registry\n" +
+			"logs <ID> / info <ID>: Inspect logs or metadata\n" +
+			"home / back          : Return to main dashboard"
+	default:
+		contentBody = "[ SETTINGS ]\n\nSelect an option from the left menu."
+	}
+	contentBox := contentBoxStyle.Render(textStyle.Render(contentBody))
 
 	settingsArea := lipgloss.JoinHorizontal(lipgloss.Top, menuBox, contentBox)
 
-	// Embedded Terminal
+	// 3. Embedded Terminal
 	terminalTitle := "╭──── TERMINAL ──● SETTINGS OVERRIDE ─"
-	targetTotalWidth := 89
-	fillCount := targetTotalWidth - len([]rune(terminalTitle)) - 1
+	fillCount := totalWidth - len([]rune(terminalTitle)) + 1
 	if fillCount < 0 {
 		fillCount = 0
 	}
-	topLine := terminalTitle + strings.Repeat("─", fillCount) + "╮"
-	topLine = lipgloss.NewStyle().Foreground(lipgloss.Color("69")).Render(topLine)
+	topLine := lipgloss.NewStyle().Foreground(termBorder).Render(terminalTitle + strings.Repeat("─", fillCount) + "╮")
 
 	historyLines := ""
 	emptyLinesNeeded := 4 - len(m.history)
@@ -83,10 +124,12 @@ func (m model) SettingsView() string {
 
 	finalInputBox := topLine + "\n" + lipgloss.NewStyle().
 		Border(lipgloss.NormalBorder(), false, true, true, true).
-		BorderForeground(lipgloss.Color("69")).Width(87).Render(historyLines+m.input.View())
+		BorderForeground(termBorder).
+		Width(totalWidth-1).
+		Render(historyLines+m.input.View())
 
-	footer := textStyle.Render("Controls: Type 'home' to return | [Esc/Ctrl+C] Exit.")
-	footerBox := baseStyle.Render(footer)
+	footer := textStyle.Render("Controls: [Tab] Menu/Terminal | [Up/Down] Navigate | [Esc] Home | [Ctrl+C] Exit")
+	footerBox := baseStyle.Width(totalWidth - 1).Render(footer)
 
 	return lipgloss.JoinVertical(lipgloss.Left, header, settingsArea, finalInputBox, footerBox)
 }

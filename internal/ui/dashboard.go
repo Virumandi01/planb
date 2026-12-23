@@ -51,6 +51,8 @@ type logLine struct {
 type model struct {
 	cpuLoad   string
 	ramUsed   string
+	width     int
+	height    int
 	instances map[string]config.Instance
 
 	input   textinput.Model
@@ -156,14 +158,87 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	totalInstances := len(m.instances)
 
 	switch msg := msg.(type) {
+
 	case tea.WindowSizeMsg:
-		return m, tea.ClearScreen
+		m.width = msg.Width
+		m.height = msg.Height
+		m.input.Width = m.width - 15
+		return m, nil
+		// Update () starts from here blow down |~ _ ~|
 	case tea.KeyMsg:
-		switch msg.Type {
-		case tea.KeyCtrlC, tea.KeyEsc:
+		// 1. Global Exit — always works from anywhere
+		if msg.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
+
+		// 2. Settings View
+		if m.currentView == "settings" {
+			switch msg.String() {
+			case "esc":
+				m.currentView = "main"
+				m.cursor = 0
+				m.focusedPanel = "terminal"
+				m.input.Focus()
+				m.addLog("Returned to Main Dashboard.", false, false)
+				return m, nil
+
+			case "tab":
+				if m.focusedPanel == "settings_menu" {
+					m.focusedPanel = "terminal"
+					m.input.Focus()
+				} else {
+					m.focusedPanel = "settings_menu"
+					m.input.Blur()
+				}
+				return m, nil
+
+			case "enter":
+				if m.focusedPanel == "terminal" {
+					val := m.input.Value()
+					m.input.SetValue("")
+					m.processCommand(val)
+				}
+				if m.focusedPanel == "settings_menu" {
+					switch m.cursor {
+
+					case 0:
+						s, _ := config.LoadSettings()
+						s.AutoHealthCheck = !s.AutoHealthCheck
+						_ = config.SaveSettings(s)
+						if s.AutoHealthCheck {
+							m.addLog("Auto Health Check Enabled.", false, false)
+						} else {
+							m.addLog("Auto Health Check Disabled.", false, false)
+						}
+					}
+				}
+				return m, nil
+
+			case "up":
+				if m.focusedPanel == "settings_menu" && m.cursor > 0 {
+					m.cursor--
+				}
+				return m, nil
+
+			case "down":
+				if m.focusedPanel == "settings_menu" && m.cursor < len(settingsMenuItems)-1 {
+					m.cursor++
+				}
+				return m, nil
+			}
+
+			if m.focusedPanel == "terminal" {
+				m.input, cmd = m.input.Update(msg)
+			}
+			return m, cmd
+		}
+
+		// 3. Main View
+		switch msg.String() {
+		case "esc":
 			return m, tea.Quit
 
-		case tea.KeyTab:
+		case "tab":
 			if m.focusedPanel == "terminal" {
 				m.focusedPanel = "table"
 				m.input.Blur()
@@ -173,28 +248,31 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 
-		case tea.KeyEnter:
+		case "enter":
 			if m.focusedPanel == "terminal" {
 				val := m.input.Value()
 				m.input.SetValue("")
 				m.processCommand(val)
 			}
 			return m, nil
-		}
 
-		if m.focusedPanel == "table" && totalInstances > 0 {
-			switch msg.String() {
-			case "up", "k":
-				if m.cursor > 0 {
-					m.cursor--
-				}
-			case "down", "j":
-				if m.cursor < totalInstances-1 {
-					m.cursor++
-				}
+		case "up":
+			if m.focusedPanel == "table" && m.cursor > 0 {
+				m.cursor--
+			}
+			return m, nil
+
+		case "down":
+			if m.focusedPanel == "table" && totalInstances > 0 && m.cursor < totalInstances-1 {
+				m.cursor++
 			}
 			return m, nil
 		}
+
+		if m.focusedPanel == "terminal" {
+			m.input, cmd = m.input.Update(msg)
+		}
+		return m, cmd
 
 	case tickMsg:
 		m.cpuLoad, m.ramUsed = monitor.GetSystemStats()
@@ -202,6 +280,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tick()
 	}
 
+	// 4. Fallback — only clamp cursor on Main view
+	if m.currentView == "main" {
+		if totalInstances == 0 {
+			m.cursor = 0
+		} else if m.cursor >= totalInstances {
+			m.cursor = totalInstances - 1
+		}
+	}
+
+	// Keep textinput blink and non-key messages working
 	if m.focusedPanel == "terminal" {
 		m.input, cmd = m.input.Update(msg)
 	}
@@ -264,6 +352,9 @@ func (m *model) processCommand(inputStr string) {
 
 	case "settings":
 		m.currentView = "settings"
+		m.cursor = 0
+		m.focusedPanel = "settings_menu"
+		m.input.Blur()
 		m.addLog("Switched to Settings Matrix.", false, false)
 		return
 
@@ -566,6 +657,7 @@ func (m model) MainView() string {
 // Router
 func (m model) View() string {
 	if m.currentView == "settings" {
+
 		return m.SettingsView()
 	}
 	return m.MainView()

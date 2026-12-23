@@ -28,11 +28,7 @@ func StartDetached(command string, dir string, stdoutLogPath string, stderrLogPa
 	cmd.Stdout = outLog
 	cmd.Stderr = errLog
 
-	// The Unix Magic: Setsid detaches the child context from the active terminal session.
-	// This prevents closing the terminal from killing the running web server.
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid: true,
-	}
+	setDetachedAttr(cmd)
 
 	// Start running immediately without waiting for it to finish
 	if err := cmd.Start(); err != nil {
