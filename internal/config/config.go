@@ -24,8 +24,6 @@ func Init() error {
 	}
 
 	planbDir := filepath.Join(homeDir, ".planb")
-
-	// Create ~/.planb/ directory if it doesn't exist
 	if err := os.MkdirAll(planbDir, 0755); err != nil {
 		return err
 	}
@@ -35,7 +33,7 @@ func Init() error {
 	// If config.json doesn't exist, create it with a default empty layout
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		defaultConfig := PlanBConfig{
-			Version:   "0.1.0",
+			Version:   "0.1.1",
 			Instances: make(map[string]Instance),
 		}
 
