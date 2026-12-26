@@ -29,12 +29,18 @@ cd into the planb folder
 
 $env:GOOS="darwin"; $env:GOARCH="arm64"; go build -buildvcs=false -o planb-mac .\cmd\planb
 
+run :
+chmod +x ~/planb-mac
+~/planb-mac open
+
 
 # for L I N U X :
 
 
 $env:GOOS="linux"; $env:GOARCH="amd64"; go build -buildvcs=false -o planb-linux .\cmd\planb
-
+run :
+chmod +x ~/planb-linux
+~/planb-linux open
 
 
 
