@@ -170,10 +170,28 @@ func UpdateLocation(db *sql.DB, idOrName, loc string) error {
 	return err
 }
 
-func UpdateStartupDelay(db *sql.DB, idOrName string, delaySec int) error {
+func UpdateStartupDelay(db *sql.DB, idOrName string, seconds int) error {
+	res, err := db.Exec(
+		`UPDATE processes SET startup_delay = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? COLLATE NOCASE OR name = ? COLLATE NOCASE`,
+		seconds, idOrName, idOrName,
+	)
+	if err != nil {
+		return err
+	}
+	if rows, _ := res.RowsAffected(); rows == 0 {
+		return fmt.Errorf("process '%s' not found", idOrName)
+	}
+	return nil
+}
+
+func UpdateAutoStart(db *sql.DB, idOrName string, enabled bool) error {
+	val := 0
+	if enabled {
+		val = 1
+	}
 	_, err := db.Exec(
-		`UPDATE processes SET startup_delay = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? OR name = ?`,
-		delaySec, idOrName, idOrName,
+		`UPDATE processes SET auto_start = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? OR name = ?`,
+		val, idOrName, idOrName,
 	)
 	return err
 }
@@ -197,6 +215,22 @@ func ListProcesses(db *sql.DB) ([]ManagedProcess, error) {
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// GetProcess returns a single managed process by ID or Name.
+func GetProcess(db *sql.DB, idOrName string) (ManagedProcess, error) {
+	var p ManagedProcess
+	var auto int
+	err := db.QueryRow(
+		`SELECT id, name, location, command, port, startup_delay, auto_start, pid, started_at, updated_at
+		 FROM processes WHERE id = ? OR name = ? LIMIT 1`,
+		idOrName, idOrName,
+	).Scan(&p.ID, &p.Name, &p.Location, &p.Command, &p.Port, &p.StartupDelay, &auto, &p.PID, &p.StartedAt, &p.UpdatedAt)
+	if err != nil {
+		return p, err
+	}
+	p.AutoStart = auto == 1
+	return p, nil
 }
 
 // DeleteProcess removes a process by ID or Name.

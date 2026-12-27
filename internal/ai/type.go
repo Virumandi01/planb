@@ -25,3 +25,13 @@ type ErrorReport struct {
 	SuggestedAction string `json:"suggested_action"`
 	LogsExcerpt     string `json:"logs_excerpt"`
 }
+type CommandRequest struct {
+	Action    string `json:"action"`     // add | start | stop | restart | delete | port | delay | autostart | info
+	ID        string `json:"id"`         // Target process ID or name (e.g. "HI")
+	Name      string `json:"name"`       // Friendly name (for add)
+	Location  string `json:"location"`   // Working directory (for add)
+	Command   string `json:"command"`    // Startup command (for add)
+	Port      int    `json:"port"`       // Optional port number
+	DelaySec  int    `json:"delay_sec"`  // Startup delay in seconds (0 to reset)
+	AutoStart bool   `json:"auto_start"` // true = enable system startup, false = disable
+}

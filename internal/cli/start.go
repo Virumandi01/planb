@@ -38,12 +38,13 @@ var startCmd = &cobra.Command{
 		nextNum := len(cfg.Instances) + 1
 		nextID := fmt.Sprintf("LH%02d", nextNum)
 
-		stdoutLog := filepath.Join(logsDir, fmt.Sprintf("%s_stdout.log", nextID))
-		stderrLog := filepath.Join(logsDir, fmt.Sprintf("%s_stderr.log", nextID))
+		logPath := filepath.Join(logsDir, fmt.Sprintf("%s_logs.log", nextID))
+		errLogPath := filepath.Join(logsDir, fmt.Sprintf("%s_err.log", nextID))
 
 		fmt.Printf("Planet VE: Launching '%s' via detached thread...\n", name)
 
-		pid, err := engine.StartDetached(runScript, currentDir, stdoutLog, stderrLog)
+		pid, err := engine.StartDetached(runScript, currentDir, logPath, errLogPath)
+
 		if err != nil {
 			fmt.Printf("Execution engine failed to launch instance: %v\n", err)
 			return

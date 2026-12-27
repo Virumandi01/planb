@@ -1,11 +1,13 @@
 package ui
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
 	"time"
 
+	"planb/internal/ai"
 	"planb/internal/config"
 	"planb/internal/monitor"
 
@@ -18,7 +20,7 @@ import (
 type AIParser interface {
 	IsEnabled() bool
 	SetEnabled(bool)
-	ParseCommand(ctx interface{}, input string) (AIAction, error)
+	ParseCommand(ctx context.Context, input string) (ai.CommandRequest, error)
 }
 
 // AIAction matches the structured JSON returned by the AI parser.
@@ -37,17 +39,30 @@ type logEntry struct {
 type tickMsg time.Time
 type statsTickMsg time.Time
 type portTickMsg time.Time
+type tableRow struct {
+	tier     string
+	id       string
+	name     string
+	port     int
+	pid      int
+	status   string
+	editable bool
+}
+
 type model struct {
 	db             *sql.DB
 	settings       config.AppSettings
 	savedProcesses []config.ManagedProcess
-	aiClient       AIParser // nil if not yet wired
+	aiClient       AIParser
+	aiRuntime      *ai.Runtime // nil if not yet wired
 	appPorts       []monitor.DetectedPort
 	osPorts        []monitor.DetectedPort
 
-	currentView          string // "main" | "logs" | "settings"
-	focusedPanel         string // "table" | "terminal" | "settings_menu" | "settings_content"
-	cursor               int
+	currentView  string // "main" | "logs" | "settings"
+	focusedPanel string // "table" | "terminal" | "settings_menu" | "settings_content"
+	cursor       int
+	tableScroll  int
+
 	settingsOptionCursor int
 	selectedProcessID    string
 	termScroll           int
@@ -77,6 +92,7 @@ func InitialModel() model {
 	m := model{
 		currentView:  "main",
 		focusedPanel: "terminal",
+		aiRuntime:    ai.NewRuntime(11434),
 		input:        ti,
 		settings:     config.DefaultSettings(),
 		width:        100,
@@ -189,17 +205,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m model) updateLogsView(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if msg.String() == "esc" {
-		m.currentView = "main"
-		m.focusedPanel = "table"
-	}
-	return m, nil
-}
-
 func (m model) updateMainView(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
-	total := len(m.savedProcesses)
+	allRows := m.allTableRows()
+	total := len(allRows)
 
 	switch msg.String() {
 	case "esc":
@@ -218,7 +227,9 @@ func (m model) updateMainView(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "up":
 		if m.focusedPanel == "table" {
-			m.cursor = MoveCursor(m.cursor, -1, total)
+			if total > 0 && m.cursor > 0 {
+				m.cursor--
+			}
 			return m, nil
 		}
 		if m.focusedPanel == "terminal" {
@@ -230,7 +241,9 @@ func (m model) updateMainView(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "down":
 		if m.focusedPanel == "table" {
-			m.cursor = MoveCursor(m.cursor, 1, total)
+			if total > 0 && m.cursor < total-1 {
+				m.cursor++
+			}
 			return m, nil
 		}
 		if m.focusedPanel == "terminal" {
@@ -249,8 +262,15 @@ func (m model) updateMainView(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.focusedPanel == "table" && total > 0 && m.cursor < total {
-			m.selectedProcessID = m.savedProcesses[m.cursor].ID
-			m.currentView = "logs"
+			sel := allRows[m.cursor]
+			if sel.editable {
+				m.selectedProcessID = sel.id
+				m.currentView = "logs"
+			} else {
+				// Read-only inspection for APPS and OS — never touches m.savedProcesses
+				m.addLog(fmt.Sprintf("[READ-ONLY %s] %s | PORT:%d | PID:%d (cannot modify unmanaged process)",
+					strings.ToUpper(sel.tier), sel.name, sel.port, sel.pid), false, false)
+			}
 			return m, nil
 		}
 	}
@@ -273,6 +293,52 @@ func (m model) View() string {
 	}
 }
 
+func (m model) allTableRows() []tableRow {
+	var list []tableRow
+
+	for _, p := range m.savedProcesses {
+		status := "OFF"
+		if p.PID > 0 {
+			status = "ON "
+		}
+		list = append(list, tableRow{
+			tier:     "managed",
+			id:       p.ID,
+			name:     p.Name,
+			port:     p.Port,
+			pid:      p.PID,
+			status:   status,
+			editable: true,
+		})
+	}
+
+	for _, a := range m.appPorts {
+		list = append(list, tableRow{
+			tier:     "app",
+			id:       "-",
+			name:     a.Name,
+			port:     a.Port,
+			pid:      int(a.PID),
+			status:   "LIVE",
+			editable: false,
+		})
+	}
+
+	for _, o := range m.osPorts {
+		list = append(list, tableRow{
+			tier:     "os",
+			id:       "-",
+			name:     o.Name,
+			port:     o.Port,
+			pid:      int(o.PID),
+			status:   "SYS",
+			editable: false,
+		})
+	}
+
+	return list
+}
+
 func (m model) MainView() string {
 	totalWidth := m.width
 	if totalWidth < 60 {
@@ -280,14 +346,13 @@ func (m model) MainView() string {
 	}
 	innerWidth := totalWidth - 4
 
-	// 1. Fixed Header (always pinned at the very top)
+	// 1. Fixed Header
 	header := HeaderStyle.Render(fmt.Sprintf(
 		"%s %s | %s  |  CPU: %s  RAM: %s",
 		AppName, AppVersion, AppTagline, m.cpuLoad, m.ramUsed,
 	))
 
-	// 2. Fixed 50/50 vertical split (no jumping when pressing Tab)
-	// Reserve: 1 header + 1 footer + 4 border lines = 6 lines
+	// 2. Fixed 50/50 vertical split
 	usable := m.height - 6
 	if usable < 10 {
 		usable = 10
@@ -295,51 +360,88 @@ func (m model) MainView() string {
 	tableHeight := usable / 2
 	termHeight := usable - tableHeight
 
-	// Build all process rows (MANAGED -> APPS -> OS)
-	var rows []string
-	rows = append(rows, DimTextStyle.Render(fmt.Sprintf("  %-6s %-22s %-8s %-8s %s", "ID", "NAME", "PORT", "STATUS", "PID")))
-	rows = append(rows, DimTextStyle.Render(strings.Repeat("─", innerWidth-2)))
+	// Build rendered lines while tracking which visual line matches m.cursor
+	allRows := m.allTableRows()
+	cursor := m.cursor
+	if cursor >= len(allRows) && len(allRows) > 0 {
+		cursor = len(allRows) - 1
+	}
 
-	rows = append(rows, TextStyle.Bold(true).Render("[ MANAGED ]"))
-	if len(m.savedProcesses) == 0 {
-		rows = append(rows, DimTextStyle.Render("  (none saved in SQLite yet)"))
-	} else {
-		for i, p := range m.savedProcesses {
-			status := ErrorStyle.Render("OFF")
-			if p.PID > 0 {
-				status = SuccessStyle.Render("ON ")
+	var bodyLines []string
+	cursorLine := 0
+	lastTier := ""
+
+	for i, r := range allRows {
+		if r.tier != lastTier {
+			if lastTier != "" {
+				bodyLines = append(bodyLines, "")
 			}
-			line := fmt.Sprintf("%-6s %-22s %-8d %-8s %d", p.ID, p.Name, p.Port, status, p.PID)
-			if m.focusedPanel == "table" && i == m.cursor {
-				rows = append(rows, EchoStyle.Render("➔ "+line))
-			} else {
-				rows = append(rows, "  "+line)
+			switch r.tier {
+			case "managed":
+				bodyLines = append(bodyLines, TextStyle.Bold(true).Render("[ MANAGED — editable ]"))
+			case "app":
+				bodyLines = append(bodyLines, TextStyle.Bold(true).Render("[ APPS — read-only ]"))
+			case "os":
+				bodyLines = append(bodyLines, DimTextStyle.Render("[ OS — read-only ]"))
 			}
+			lastTier = r.tier
+		}
+
+		var statusStyled string
+		switch r.status {
+		case "ON ":
+			statusStyled = SuccessStyle.Render("ON ")
+		case "OFF":
+			statusStyled = ErrorStyle.Render("OFF")
+		default:
+			statusStyled = r.status
+		}
+
+		lineText := fmt.Sprintf("%-6s %-22s %-8d %-8s %d", r.id, r.name, r.port, statusStyled, r.pid)
+		if m.focusedPanel == "table" && i == m.cursor {
+			cursorLine = len(bodyLines)
+			bodyLines = append(bodyLines, SuccessStyle.Bold(true).Render("➔ ")+lineText)
+		} else if r.tier == "os" {
+			bodyLines = append(bodyLines, DimTextStyle.Render("  "+lineText))
+		} else {
+			bodyLines = append(bodyLines, TextStyle.Render("  "+lineText))
 		}
 	}
 
-	rows = append(rows, "", TextStyle.Bold(true).Render("[ APPS ]"))
-	if len(m.appPorts) == 0 {
-		rows = append(rows, DimTextStyle.Render("  (no listening apps detected)"))
-	} else {
-		for _, a := range m.appPorts {
-			rows = append(rows, TextStyle.Render(fmt.Sprintf("  %-6s %-22s %-8d %-8s %d", "-", a.Name, a.Port, "LIVE", a.PID)))
-		}
+	if len(allRows) == 0 {
+		bodyLines = append(bodyLines, DimTextStyle.Render("  (no listening processes detected yet)"))
 	}
 
-	if len(m.osPorts) > 0 {
-		rows = append(rows, "", DimTextStyle.Render("[ OS ]"))
-		for _, o := range m.osPorts {
-			rows = append(rows, DimTextStyle.Render(fmt.Sprintf("  %-6s %-22s %-8d %-8s %d", "-", o.Name, o.Port, "SYS", o.PID)))
-		}
+	// Reserve 2 lines at top of table for column header + divider
+	colHeader := DimTextStyle.Render(fmt.Sprintf("  %-6s %-22s %-8s %-8s %s", "ID", "NAME", "PORT", "STATUS", "PID"))
+	divider := DimTextStyle.Render(strings.Repeat("─", innerWidth-2))
+
+	visibleBody := tableHeight - 2
+	if visibleBody < 1 {
+		visibleBody = 1
 	}
 
-	// Clamp/slice rows so the Processes box NEVER overflows its 50% height
-	if len(rows) > tableHeight {
-		rows = rows[:tableHeight]
+	// Auto-scroll window to keep the selected cursor always visible
+	startRow := m.tableScroll
+	if cursorLine < startRow {
+		startRow = cursorLine
 	}
-	for len(rows) < tableHeight {
-		rows = append(rows, "")
+	if cursorLine >= startRow+visibleBody {
+		startRow = cursorLine - visibleBody + 1
+	}
+	if startRow < 0 {
+		startRow = 0
+	}
+	endRow := startRow + visibleBody
+	if endRow > len(bodyLines) {
+		endRow = len(bodyLines)
+	}
+
+	var tableLines []string
+	tableLines = append(tableLines, colHeader, divider)
+	tableLines = append(tableLines, bodyLines[startRow:endRow]...)
+	for len(tableLines) < tableHeight {
+		tableLines = append(tableLines, "")
 	}
 
 	tableBox := lipgloss.NewStyle().
@@ -348,14 +450,13 @@ func (m model) MainView() string {
 		Padding(0, 1).
 		Width(totalWidth - 2).
 		Height(tableHeight).
-		Render(strings.Join(rows, "\n"))
+		Render(strings.Join(tableLines, "\n"))
 
-	// 3. Fixed 50% Terminal Box (scrollable history + prompt pinned at bottom)
-	visibleHistory := termHeight - 1 // reserve 1 line for the active prompt
+	// 3. Fixed 50% Scrollable Terminal
+	visibleHistory := termHeight - 1
 	if visibleHistory < 1 {
 		visibleHistory = 1
 	}
-
 	end := len(m.history) - m.termScroll
 	if end < 0 {
 		end = 0
@@ -389,7 +490,7 @@ func (m model) MainView() string {
 		Render(strings.Join(termLines, "\n"))
 
 	// 4. Fixed Footer
-	footer := FooterStyle.Render("[Tab] Switch Panel | [Esc] Back | config (settings)")
+	footer := FooterStyle.Render("[Tab] Switch Pane | [Up/Down] Move/Scroll | [Enter] Inspect/Logs/Run | [Esc] Exit")
 
 	return lipgloss.JoinVertical(lipgloss.Left, header, tableBox, termBox, footer)
 }

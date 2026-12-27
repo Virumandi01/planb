@@ -1,62 +1,85 @@
 package engine
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
+	"time"
 )
 
-// StartDetached launched a backend script completely severed from the parent terminal.
-func StartDetached(command string, dir string, stdoutLogPath string, stderrLogPath string) (int, error) {
-	// Create individual log files for STDOUT and STDERR on demand
-	outLog, err := os.OpenFile(stdoutLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		return 0, fmt.Errorf("failed to create stdout log: %w", err)
+// StartDetached launches a backend command and stamps every stdout/stderr line
+// with a permanent timestamp into logPath and errLogPath.
+func StartDetached(command string, dir string, logPath string, errLogPath string) (int, error) {
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command("cmd", "/C", command)
+	} else {
+		cmd = exec.Command("sh", "-c", command)
 	}
-	errLog, err := os.OpenFile(stderrLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		outLog.Close()
-		return 0, fmt.Errorf("failed to create stderr log: %w", err)
-	}
-
-	// Spin up the process via standard Unix shell execution
-	cmd := exec.Command("sh", "-c", command)
 	cmd.Dir = dir
 
-	// Bind outputs directly to the respective log files in ~/.planb/logs/
-	cmd.Stdout = outLog
-	cmd.Stderr = errLog
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return 0, fmt.Errorf("stderr pipe: %w", err)
+	}
 
 	setDetachedAttr(cmd)
 
-	// Start running immediately without waiting for it to finish
 	if err := cmd.Start(); err != nil {
-		outLog.Close()
-		errLog.Close()
 		return 0, err
 	}
 
-	// Clean up open file pointers safely in the main tool thread;
-	// the detached process keeps its own copies of the descriptors.
-	outLog.Close()
-	errLog.Close()
+	go streamToFile(stdout, logPath, "LOG", nil)
+	go streamToFile(stderr, errLogPath, "ERR", nil)
 
 	return cmd.Process.Pid, nil
 }
 
-// StopInstance kills a detached process instantly using its PID.
+func streamToFile(pipe io.Reader, path string, tag string, onLine func(string)) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(pipe)
+	for scanner.Scan() {
+		ts := time.Now().Format("2006-01-02 15:04:05")
+		text := scanner.Text()
+		line := fmt.Sprintf("[%s] [%s] %s\n", ts, tag, text)
+		_, _ = f.WriteString(line)
+		if onLine != nil {
+			onLine(text)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		ts := time.Now().Format("2006-01-02 15:04:05")
+		_, _ = f.WriteString(fmt.Sprintf("[%s] [%s] scanner error: %v\n", ts, tag, err))
+	}
+}
+
 func StopInstance(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	if runtime.GOOS == "windows" {
+		return exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", pid)).Run()
+	}
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		return err
 	}
-
-	// Send SIGTERM (Graceful Kill Signal)
 	return proc.Signal(syscall.SIGTERM)
 }
 
-// IsPIDAlive checks if a process ID is still alive in the OS kernel
 func IsPIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -65,7 +88,9 @@ func IsPIDAlive(pid int) bool {
 	if err != nil {
 		return false
 	}
-	// Signal 0 probes whether the PID exists without killing it
+	if runtime.GOOS == "windows" {
+		return true
+	}
 	err = proc.Signal(syscall.Signal(0))
 	return err == nil
 }
